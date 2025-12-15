@@ -1,203 +1,278 @@
-/**
-   Simon Game for Arduino with Score display
-
-   Copyright (C) 2022, Uri Shaked
-
-   Released under the MIT License.
-*/
-
 #include <Arduino.h>
-#include <pitches.h>
+#include <Servo.h>
+#include <SPI.h>
+#include <MFRC522.h>
 
-/* Constants - define pin numbers for LEDs,
-   buttons and speaker, and also the game tones: */
-const uint8_t ledPins[] = {9, 10, 11, 12};
-const uint8_t buttonPins[] = {2, 3, 4, 5};
-#define SPEAKER_PIN 8
 
-// These are connected to 74HC595 shift register (used to show game score):
-const int LATCH_PIN = A1;  // 74HC595 pin 12
-const int DATA_PIN = A0;  // 74HC595pin 14
-const int CLOCK_PIN = A2;  // 74HC595 pin 11
+// Pin Definitions
+#define SERVO_PIN 21  // Servo Signal Pin (Normal direction)
+#define SERVO2_PIN 2 // Servo 2 Signal Pin (Reverse direction)
+#define SS_PIN    5   // MFRC522 SDA pin
+#define RST_PIN   22  // MFRC522 RST pin
+#define TRIG_PIN 4    // HC-SR04 Trigger Pin
+#define ECHO_PIN 14   // HC-SR04 Echo Pin
+#define DISTANCE_THRESHOLD 40  // Distance threshold in cm (object detected if < 30cm)
 
-#define MAX_GAME_LENGTH 100
+// Servo Positions
+#define CLOSED_POS 0   // Posisi tertutup
+#define OPEN_POS 80    // Posisi terbuka (80 derajat)
+#define SERVO2_CLOSED_POS 80  // Servo 2 closed 
+#define SERVO2_OPEN_POS 0     // Servo 2 open position (reverse direction)
 
-const int gameTones[] = { NOTE_G3, NOTE_C4, NOTE_E4, NOTE_G5};
 
-/* Global variables - store the game state */
-uint8_t gameSequence[MAX_GAME_LENGTH] = {0};
-uint8_t gameIndex = 0;
+// Objects
+Servo myServo;      // Normal direction servo
+Servo myServo2;     // Reverse direction servo
+MFRC522 mfrc522(SS_PIN, RST_PIN);
 
-/**
-   Set up the Arduino board and initialize Serial communication
-*/
-void setup() {
-  Serial.begin(9600);
-  for (byte i = 0; i < 4; i++) {
-    pinMode(ledPins[i], OUTPUT);
-    pinMode(buttonPins[i], INPUT_PULLUP);
-  }
-  pinMode(SPEAKER_PIN, OUTPUT);
-  pinMode(LATCH_PIN, OUTPUT);
-  pinMode(CLOCK_PIN, OUTPUT);
-  pinMode(DATA_PIN, OUTPUT);
-
-  // The following line primes the random number generator.
-  // It assumes pin A3 is floating (disconnected):
-  randomSeed(analogRead(A3));
-}
-
-/* Digit table for the 7-segment display */
-const uint8_t digitTable[] = {
-  0b11000000,
-  0b11111001,
-  0b10100100,
-  0b10110000,
-  0b10011001,
-  0b10010010,
-  0b10000010,
-  0b11111000,
-  0b10000000,
-  0b10010000,
+// Allowed RFID UIDs (add your card UIDs here)
+String allowedUIDs[] = {
+  "7EFD3206",  // Example UID 1
+  "0D888104",  // Example UID 2
+  "17958304",
+  "640A7F04",
+  "82577E04",
+  "F50B7F04",
+  "7B338004"
 };
-const uint8_t DASH = 0b10111111;
+const int numAllowedUIDs = sizeof(allowedUIDs) / sizeof(allowedUIDs[0]);
 
-void sendScore(uint8_t high, uint8_t low) {
-  digitalWrite(LATCH_PIN, LOW);
-  shiftOut(DATA_PIN, CLOCK_PIN, MSBFIRST, low);
-  shiftOut(DATA_PIN, CLOCK_PIN, MSBFIRST, high);
-  digitalWrite(LATCH_PIN, HIGH);
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("=================================");
+  Serial.println("Test Servo Motor + RFID - ESP32");
+  Serial.println("=================================");
+
+  // Initialize Servos
+  myServo.attach(SERVO_PIN);
+  Serial.print("Servo 1 attached to pin ");
+  Serial.println(SERVO_PIN);
+  
+  myServo2.attach(SERVO2_PIN);
+  Serial.print("Servo 2 attached to pin ");
+  Serial.println(SERVO2_PIN);
+
+  // Initialize HC-SR04 Ultrasonic Sensor
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  Serial.print("HC-SR04 Ultrasonic Sensor initialized (TRIG=");
+  Serial.print(TRIG_PIN);
+  Serial.print(", ECHO=");
+  Serial.print(ECHO_PIN);
+  Serial.println(")");
+
+  // Initialize SPI and MFRC522
+  Serial.println("Initializing SPI...");
+  SPI.begin();
+  Serial.println("SPI initialized.");
+  Serial.println("Initializing MFRC522...");
+  mfrc522.PCD_Init();
+  Serial.print("MFRC522 RFID initialized (SDA=");
+  Serial.print(SS_PIN);
+  Serial.print(", RST=");
+  Serial.print(RST_PIN);
+  Serial.println(")");
+
+  Serial.println("Setting servos to closed position...");
+  myServo.write(CLOSED_POS);
+  myServo2.write(SERVO2_CLOSED_POS);
+  delay(1000);
+
+  Serial.println("=================================");
+  Serial.println("Commands:");
+  Serial.println("  'open' - Open both servos");
+  Serial.println("  'close' - Close both servos");
+  Serial.println("  'sweep' - Test sweep 0-180");
+  Serial.println("  Scan RFID chip to OPEN both servos");
+  Serial.println("  Servos auto-close after 3x no object detected");
+  Serial.println("=================================");
+  Serial.println();
 }
 
-void displayScore() {
-  int high = gameIndex % 100 / 10;
-  int low = gameIndex % 10;
-  sendScore(high ? digitTable[high] : 0xff, digitTable[low]);
+// Function to check if RFID UID is allowed
+bool isUIDAllowed(String uid) {
+  for (int i = 0; i < numAllowedUIDs; i++) {
+    if (uid.equalsIgnoreCase(allowedUIDs[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
-/**
-   Lights the given LED and plays a suitable tone
-*/
-void lightLedAndPlayTone(byte ledIndex) {
-  digitalWrite(ledPins[ledIndex], HIGH);
-  tone(SPEAKER_PIN, gameTones[ledIndex]);
-  delay(300);
-  digitalWrite(ledPins[ledIndex], LOW);
-  noTone(SPEAKER_PIN);
+// Function to measure distance using HC-SR04
+float getDistance() {
+  // Clear the trigger pin
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  
+  // Send 10us pulse to trigger
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  // Read the echo pin
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000); // 30ms timeout
+  
+  // Calculate distance in cm (duration/2 because sound travels to object and back)
+  float distance = duration * 0.034 / 2;
+  
+  return distance;
 }
 
-/**
-   Plays the current sequence of notes that the user has to repeat
-*/
-void playSequence() {
-  for (int i = 0; i < gameIndex; i++) {
-    byte currentLed = gameSequence[i];
-    lightLedAndPlayTone(currentLed);
-    delay(50);
+// Function to move both servos smoothly
+void moveServosSmooth(int targetPos1, int targetPos2) {
+  int currentPos1 = myServo.read();
+  int currentPos2 = myServo2.read();
+  
+  // Calculate steps needed for each servo
+  int steps1 = abs(targetPos1 - currentPos1);
+  int steps2 = abs(targetPos2 - currentPos2);
+  int maxSteps = max(steps1, steps2);
+  
+  // Move both servos simultaneously
+  for (int step = 0; step <= maxSteps; step++) {
+    // Servo 1 movement
+    if (step <= steps1) {
+      int pos1 = currentPos1 + (targetPos1 - currentPos1) * step / steps1;
+      myServo.write(pos1);
+    }
+    
+    // Servo 2 movement
+    if (step <= steps2) {
+      int pos2 = currentPos2 + (targetPos2 - currentPos2) * step / steps2;
+      myServo2.write(pos2);
+    }
+    
+    delay(20); // Delay between each step
   }
 }
 
-/**
-    Waits until the user pressed one of the buttons,
-    and returns the index of that button
-*/
-byte readButtons() {
-  while (true) {
-    for (byte i = 0; i < 4; i++) {
-      byte buttonPin = buttonPins[i];
-      if (digitalRead(buttonPin) == LOW) {
-        return i;
+bool isOpen = false;
+unsigned long lastSensorCheck = 0;
+const unsigned long sensorCheckInterval = 2000; // Check every 2 seconds
+int noObjectCount = 0; // Counter for consecutive no-object detections
+const int noObjectThreshold = 3; // Close servo after 3 no-object detections
+
+void loop() {
+  unsigned long currentMillis = millis();
+  
+  // HC-SR04 Ultrasonic Sensor reading (every 2 seconds) - only when servos are open
+  if (isOpen && (currentMillis - lastSensorCheck >= sensorCheckInterval)) {
+    lastSensorCheck = currentMillis;
+    
+    float distance = getDistance();
+    
+    // Check if measurement is valid (0 means timeout/error)
+    if (distance > 0 && distance < 400) {
+      Serial.print(">>> HC-SR04: Distance = ");
+      Serial.print(distance);
+      Serial.println(" cm");
+      
+      if (distance < DISTANCE_THRESHOLD) {
+        Serial.println(">>> Object detected (within threshold)!");
+        noObjectCount = 0; // Reset counter when object is detected
+      } else {
+        noObjectCount++;
+        Serial.print(">>> No object detected. Count: ");
+        Serial.print(noObjectCount);
+        Serial.print("/");
+        Serial.println(noObjectThreshold);
+        
+        // Close servos after 3 consecutive no-object detections
+        if (noObjectCount >= noObjectThreshold) {
+          Serial.println(">>> Auto-closing both servos (no object detected 3 times)...");
+          moveServosSmooth(CLOSED_POS, SERVO2_CLOSED_POS);
+          isOpen = false;
+          noObjectCount = 0;
+        }
+      }
+    } else {
+      // Invalid reading - treat as no object
+      Serial.println(">>> HC-SR04: Invalid reading (counted as no object)");
+      noObjectCount++;
+      Serial.print(">>> No object detected. Count: ");
+      Serial.print(noObjectCount);
+      Serial.print("/");
+      Serial.println(noObjectThreshold);
+      
+      // Close servos after 3 consecutive no-object detections
+      if (noObjectCount >= noObjectThreshold) {
+        Serial.println(">>> Auto-closing both servos (no object detected 3 times)...");
+        moveServosSmooth(CLOSED_POS, SERVO2_CLOSED_POS);
+        isOpen = false;
+        noObjectCount = 0;
       }
     }
-    delay(1);
   }
-}
 
-/**
-  Play the game over sequence, and report the game score
-*/
-void gameOver() {
-  Serial.print("Game over! your score: ");
-  Serial.println(gameIndex - 1);
-  gameIndex = 0;
-  delay(200);
-
-  // Play a Wah-Wah-Wah-Wah sound
-  tone(SPEAKER_PIN, NOTE_DS5);
-  delay(300);
-  tone(SPEAKER_PIN, NOTE_D5);
-  delay(300);
-  tone(SPEAKER_PIN, NOTE_CS5);
-  delay(300);
-  for (byte i = 0; i < 10; i++) {
-    for (int pitch = -10; pitch <= 10; pitch++) {
-      tone(SPEAKER_PIN, NOTE_C5 + pitch);
-      delay(5);
-    }
-  }
-  noTone(SPEAKER_PIN);
-
-  sendScore(DASH, DASH);
-  delay(500);
-}
-
-/**
-   Get the user's input and compare it with the expected sequence.
-*/
-bool checkUserSequence() {
-  for (int i = 0; i < gameIndex; i++) {
-    byte expectedButton = gameSequence[i];
-    byte actualButton = readButtons();
-    lightLedAndPlayTone(actualButton);
-    if (expectedButton != actualButton) {
-      return false;
+  // Serial command handling
+  if (Serial.available() > 0) {
+    String command = Serial.readStringUntil('\n');
+    command.trim();
+    if (command.equalsIgnoreCase("open")) {
+      Serial.println(">>> Opening both servos...");
+      moveServosSmooth(OPEN_POS, SERVO2_OPEN_POS);
+      isOpen = true;
+      noObjectCount = 0;
+    } else if (command.equalsIgnoreCase("close")) {
+      Serial.println(">>> Closing both servos...");
+      moveServosSmooth(CLOSED_POS, SERVO2_CLOSED_POS);
+      isOpen = false;
+      noObjectCount = 0;
+    } else if (command.equalsIgnoreCase("sweep")) {
+      Serial.println(">>> Sweep servo 0-180...");
+      for (int pos = 0; pos <= 180; pos += 10) {
+        myServo.write(pos);
+        delay(50);
+      }
+      for (int pos = 180; pos >= 0; pos -= 10) {
+        myServo.write(pos);
+        delay(50);
+      }
+      Serial.println(">>> Sweep selesai.");
+    } else {
+      Serial.println("Perintah tidak dikenali. Gunakan: open, close, sweep");
     }
   }
 
-  return true;
-}
+  // RFID scan handling - only opens servo (doesn't close)
+  if (mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial()) {
+    // Read UID and convert to string
+    String scannedUID = "";
+    Serial.print("RFID chip detected. UID: ");
+    for (byte i = 0; i < mfrc522.uid.size; i++) {
+      if (mfrc522.uid.uidByte[i] < 0x10) {
+        scannedUID += "0";
+        Serial.print("0");
+      }
+      scannedUID += String(mfrc522.uid.uidByte[i], HEX);
+      Serial.print(mfrc522.uid.uidByte[i], HEX);
+    }
+    Serial.println();
+    scannedUID.toUpperCase(); // Normalize to uppercase
 
-/**
-   Plays a hooray sound whenever the user finishes a level
-*/
-void playLevelUpSound() {
-  tone(SPEAKER_PIN, NOTE_E4);
-  delay(150);
-  tone(SPEAKER_PIN, NOTE_G4);
-  delay(150);
-  tone(SPEAKER_PIN, NOTE_E5);
-  delay(150);
-  tone(SPEAKER_PIN, NOTE_C5);
-  delay(150);
-  tone(SPEAKER_PIN, NOTE_D5);
-  delay(150);
-  tone(SPEAKER_PIN, NOTE_G5);
-  delay(150);
-  noTone(SPEAKER_PIN);
-}
+    // Check if UID is allowed
+    if (isUIDAllowed(scannedUID)) {
+      Serial.println(">>> Access GRANTED!");
+      
+      // Only open servos if they're closed
+      if (!isOpen) {
+        Serial.println(">>> Opening both servos...");
+        moveServosSmooth(OPEN_POS, SERVO2_OPEN_POS);
+        isOpen = true;
+        noObjectCount = 0; // Reset counter when opening
+      } else {
+        Serial.println(">>> Servos already open, ignoring RFID.");
+      }
+    } else {
+      Serial.println(">>> Access DENIED! Unauthorized card.");
+    }
+    
+    mfrc522.PICC_HaltA();
+    mfrc522.PCD_StopCrypto1();
 
-/**
-   The main game loop
-*/
-void loop() {
-  displayScore();
-
-  // Add a random color to the end of the sequence
-  gameSequence[gameIndex] = random(0, 4);
-  gameIndex++;
-  if (gameIndex >= MAX_GAME_LENGTH) {
-    gameIndex = MAX_GAME_LENGTH - 1;
-  }
-
-  playSequence();
-  if (!checkUserSequence()) {
-    gameOver();
-  }
-
-  delay(300);
-
-  if (gameIndex > 0) {
-    playLevelUpSound();
-    delay(300);
+    delay(1000); // debounce delay
   }
 }
